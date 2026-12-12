@@ -1,0 +1,415 @@
+<?php
+
+use Tpay\Api\Api;
+use Tpay\Api\Errors\SignatureVerificationError;
+if (file_exists(__DIR__ . '/vendor/autoload.php')) {
+  include_once __DIR__ . '/vendor/autoload.php';
+}
+if (!class_exists('Tpay\Api\Api') && file_exists(__DIR__ . '/libraries/tpay-php/Tpay.php')) {
+  include_once __DIR__ . '/libraries/tpay-php/Tpay.php';
+}
+
+/**
+ * Implements hook_menu().
+ */
+function commerce_tpay_menu() {
+  // Pseudo Url after payement data is entered to capture payment.
+  $items['capture-payment'] = array(
+    'title' => 'Capture Payement',
+    'description' => 'Adjust administration menu settings.',
+    'page callback' => 'commerce_tpay_capture_payment',
+    'access callback' => TRUE,
+  );
+
+  // Add a menu item for refunding authorizations.
+  $items['admin/commerce/orders/%commerce_order/payment/%commerce_payment_transaction/tpay-refund'] = array(
+    'title' => 'Refund',
+    'page callback' => 'drupal_get_form',
+    'page arguments' => array('commerce_tpay_refund_form', 3, 5),
+    'access callback' => 'commerce_tpay_refund_access',
+    'access arguments' => array(3, 5),
+    'type' => MENU_DEFAULT_LOCAL_TASK,
+    'context' => MENU_CONTEXT_INLINE,
+    'weight' => 2,
+    'file' => 'includes/commerce_tpay.admin.inc',
+  );
+  return $items;
+}
+
+/**
+ * Administration forms form payment method.
+ */
+function commerce_tpay_settings_form($settings = NULL) {
+  $form = array();
+  $settings = (array) $settings + array(
+    'key_id' => '',
+    'key_secret' => '',
+    'url' => '',
+  );
+  $form['key_id'] = array(
+    '#type' => 'textfield',
+    '#title' => t('Key ID'),
+    '#default_value' => $settings['key_id'],
+  );
+  $form['key_secret'] = array(
+    '#type' => 'textfield',
+    '#title' => t('Key Secret'),
+    '#default_value' => $settings['key_secret'],
+  );
+  $url = array(0 => t('Test'),1 => t('Production'));
+  $form['url'] = array(
+    '#type' => 'radios',
+    '#title' => t('Base URI'),
+    '#options' => $url,
+    '#default_value' => $settings['url'],
+  );
+  return $form;
+}
+
+/**
+ * Implements hook_commerce_payment_method_info().
+ */
+function commerce_tpay_commerce_payment_method_info() {
+  // $icon = _commerce_payumoney_icons();
+  $display_title = t('Tpay');
+  $payment_methods = array();
+  $payment_methods['commerce_tpay'] = array(
+    'title' => t("TPay"),
+    'display_title' => $display_title,
+    'short_title' => 'TPay Payment Gateway',
+    'description' => t("TPay Payment Gateway"),
+    'active' => TRUE,
+    'terminal' => TRUE,
+    'offsite' => TRUE,
+    'offsite_autoredirect' => FALSE,
+  );
+  return $payment_methods;
+}
+
+/**
+ * Implements CALLBACK_commerce_payment_method_redirect_form().
+ */
+function commerce_tpay_redirect_form($form, &$form_state, $order, $payment_method) {
+  global $base_url;
+
+  // Error message to display when keys are not added in the payment method rules.
+  if (empty($payment_method['settings']['key_id']) || empty($payment_method['settings']['key_secret'])) {
+    drupal_set_message(t('Tpay has not been configured. The test account is used. Visit the <a href="!url">payment settings</a> to change this.', array('!url' => url('admin/commerce/config/payment-methods'))), 'warning');
+  }
+
+  $wrapper = entity_metadata_wrapper('commerce_order', $order);
+  $billing_address = $wrapper->commerce_customer_billing->commerce_customer_address->value();
+  $commerce_order_id = $order->order_id;
+  $key_id = $payment_method['settings']['key_id'];
+  $key_secret = $payment_method['settings']['key_secret'];
+
+  $currency = strtoupper((string) $wrapper->commerce_order_total->currency_code->value());
+  $rawMinorAmount = $wrapper->commerce_order_total->amount->value();
+  $decimalAmount = round((float) commerce_currency_amount_to_decimal($rawMinorAmount, $currency), 2);
+  $checkoutAmount = ($currency === 'INR')
+    ? number_format($decimalAmount, 2, '.', '')
+    : (int) round($decimalAmount * 100);
+  $receipt = 'DC_' . $commerce_order_id;
+  $payment_capture = 1;
+  $notes = '';
+
+  $tpay_order = tpay_order($decimalAmount, $key_id, $key_secret, $currency, $receipt, $payment_capture, $notes);
+  $merchant_order_id = !empty($tpay_order['id']) ? (string) $tpay_order['id'] : $receipt;
+  $order->data['merchant_order_id'] = $merchant_order_id;
+  $order->data['payment_method_instance_id'] = $payment_method['instance_id'];
+  commerce_order_save($order);
+
+  $form['help']['#markup'] = '<div class="checkout-help">' . t('Please wait while you are redirected to the payment server. If nothing happens within 10 seconds, please click on the button below.') . '</div>';
+
+  $form['tpay_payment_id'] = array(
+    '#attributes' => array('id' => 'tpay-payment-id'),
+     '#type' => 'hidden',
+     '#value' => '',
+  );
+
+  $form['submit'] = array(
+    '#type' => 'submit',
+    '#id' => 'tpay-button1',
+    '#value' => t('Proceed to payment'),
+  );
+  $form['#attached']['js'][] = "https://api.21t.cc/form/checkout.js";
+
+  drupal_add_js(array('commerce_tpay' => array(
+    'amount' => $checkoutAmount,
+    'currency' => $currency,
+    'key' => $key_id,
+    'site_name' => variable_get('site_name', 'Drupal Store'),
+    'email' => $order->mail,
+    'logo' => $base_url . "/" . drupal_get_path('module', 'commerce_tpay') .'/logo.png',
+    'order_id' => $merchant_order_id,
+    'commerce_order_id' => $commerce_order_id,
+    'billing_address' => $billing_address
+  )), array('type' => 'setting'));
+
+  $form['#attached']['js'][] = drupal_get_path('module', 'commerce_tpay') . '/commerce_tpay.js';
+
+  return array(
+    'form' => array(
+      '#type' => 'markup',
+      '#markup' => drupal_render($form),
+    ),
+  );
+
+}
+
+/**
+ * Creates an example payment transaction for the specified charge amount.
+ *
+ * @param $payment_method
+ *   The payment method instance object used to charge this payment.
+ * @param $order
+ *   The order object the payment applies to.
+ * @param $charge
+ *   An array indicating the amount and currency code to charge.
+ */
+function commerce_tpay_transaction($key_id, $key_secret, $order) {
+  $api = new Api($key_id, $key_secret);
+
+  // Need to store tpay payment id in transaction .. this all is hit and trial.
+  $wrapper = entity_metadata_wrapper('commerce_order', $order);
+  $currency = $wrapper->commerce_order_total->currency_code->value();
+  $amount = $wrapper->commerce_order_total->amount->value();
+
+  $payment = $api->order->fetch($order->data['merchant_order_id']);
+  $payment_object = $payment->payments();
+  $status = $payment_object['items'][0]->status; // eg : refunded, captured, authorized, failed.
+  $refund_status = $payment_object['items'][0]->refund_status; // eg : full, partial
+  $amount_refunded = ($payment_object['items'][0]->amount_refunded)/100;
+  $service_tax = $payment_object['items'][0]->service_tax;
+  // card_id
+  //  @TODO Save Card details , method of payement etc.
+
+  $transaction = commerce_payment_transaction_new('commerce_tpay', $order->order_id);
+  $transaction->instance_id = $order->data['payment_method_instance_id'];
+  $transaction->amount = $amount;
+  $transaction->currency_code = $currency;
+  $transaction->remote_id = $payment_object['items'][0]->id;
+  // $transaction->remote_id = $txnid;
+  $instance = explode('|', $transaction->instance_id);
+  $transaction->payment_method = $instance[0];
+  //  @TODO Update transaction message .
+  $transaction->message = 'Tpay ....';
+  $transaction->message_variables = '';
+
+  // Succeessful.
+  if ($status == "captured") {
+    // Status is success.
+    $transaction->remote_status = t('Success');
+    $transaction->message = t('Your transation ID is :') . t('. Payment received at') . ' ' . date("d-m-Y H:i:s", REQUEST_TIME);
+    $transaction->status = COMMERCE_PAYMENT_STATUS_SUCCESS;
+  }
+  elseif ($status == "authorized") {
+    // Batch process - Pending orders.
+    $transaction->remote_status = t('Pending');
+    $transaction->message = t('Your transation ID is :') . t('. Payment pending at') . ' ' . date("d-m-Y H:i:s", REQUEST_TIME);
+    $transaction->status = COMMERCE_PAYMENT_STATUS_PENDING;
+  }
+  elseif ($status == "failed") {
+    // Failed transaction.
+    $transaction->remote_status = t('Failure');
+    $transaction->message = t('Your transation ID is :') . t('. Payment failed at') . ' ' . date("d-m-Y H:i:s", REQUEST_TIME);
+    $transaction->status = COMMERCE_PAYMENT_STATUS_FAILURE;
+  }
+  commerce_payment_transaction_save($transaction);
+}
+
+
+function commerce_tpay_capture_payment() {
+  $amount = $_GET['amount'] ?? '';
+  $commerce_order_id = (int) ($_GET['order_id'] ?? 0);
+  $response = json_decode((string) ($_GET['response'] ?? '{}'), true);
+  $tpay_signature = (string) ($response['tpay_signature'] ?? '');
+  $tpay_payment_id = (string) ($response['tpay_payment_id'] ?? '');
+
+  $order = commerce_order_load($commerce_order_id);
+  if (!$order || empty($order->data['payment_method_instance_id'])) {
+    drupal_set_message(t('Order not found for payment capture.'), 'error');
+    drupal_goto('<front>');
+    return;
+  }
+
+  $payment_method = commerce_payment_method_instance_load($order->data['payment_method_instance_id']);
+  $key_id = $payment_method['settings']['key_id'];
+  $key_secret = $payment_method['settings']['key_secret'];
+  $tpay_order_id = (string) ($response['tpay_order_id'] ?? ($order->data['merchant_order_id'] ?? ('DC_' . $commerce_order_id)));
+
+  $order->data['tpay_payment_id'] = $tpay_payment_id;
+  commerce_order_save($order);
+
+  // Validating Signature first.
+  $success = true;
+  $error = "Payment Failed";
+  if (!empty($tpay_payment_id)) {
+    $api = new Api($key_id, $key_secret);
+    try {
+      $attributes = array(
+        'tpay_order_id'   => $tpay_order_id,
+        'tpay_payment_id' => $tpay_payment_id,
+        'tpay_signature'  => $tpay_signature
+      );
+      $api->utility->verifyPaymentSignature($attributes);
+      capture_payment($tpay_payment_id, $amount, $commerce_order_id, (object) $payment_method['settings']);
+      commerce_tpay_transaction($key_id, $key_secret, $order);
+    } catch (SignatureVerificationError $e) {
+      $success = false;
+      $error = 'Tpay Error : ' . $e->getMessage();
+    } catch (Exception $e) {
+      $success = false;
+      $error = 'Tpay Error : ' . $e->getMessage();
+    }
+  } else {
+    $success = false;
+  }
+  // If Payment is successfully captured at tpay end, then update
+  // commerce order status to checkout_complete and redirect page to complete.
+  if ($success === true) {
+    $message = "Your payment was successful. Payment ID: {$tpay_payment_id}";
+
+    // DO not need to  save order after order_status_update because 3rd arg is by default FALSE.
+    commerce_order_status_update($order, 'checkout_complete');
+    drupal_set_message(t($message));
+    drupal_goto("checkout/".$commerce_order_id."/complete");
+  }
+  else {
+    $message = "Your payment failed. {$error}";
+    drupal_set_message(t($message), 'error');
+    drupal_goto("checkout/" . $commerce_order_id . "/review");
+  }
+}
+
+/**
+ * Determines access to the prior to transactions.
+ *
+ * @param $order
+ *   The order the transaction is on.
+ * @param $transaction
+ *   The payment transaction object to be captured.
+ *
+ * @return
+ *   TRUE or FALSE indicating capture access.
+ */
+function commerce_tpay_refund_access($order, $transaction) {
+  return TRUE;
+}
+
+
+/**
+ * Refund a transaction
+ * @param object $capture_transaction
+ *   Transaction to be refunded
+ * @param decimal $amount
+ *   Ammount to be refunded as a decimal
+ * @return boolean
+ */
+function commerce_tpay_refund_transaction($capture_transaction, $amount, $order, $payment_method) {
+  $return = FALSE;
+  $key_id = $payment_method['settings']['key_id'];
+  $key_secret = $payment_method['settings']['key_secret'];
+  $api = new Api($key_id, $key_secret);
+  $instance_id = $capture_transaction->instance_id;
+  $payment_method = commerce_payment_method_instance_load($instance_id);
+
+  $transaction = commerce_payment_transaction_new('commerce_tpay', $capture_transaction->order_id);
+  $transaction->amount = - commerce_currency_decimal_to_amount($amount, $capture_transaction->currency_code);
+  $transaction->currency_code = $capture_transaction->currency_code;
+  $transaction->status = COMMERCE_PAYMENT_STATUS_PENDING;
+  $transaction->instance_id = $payment_method['instance_id'];
+  $transaction->remote_id = $capture_transaction->remote_id;
+
+  commerce_payment_transaction_save($transaction);
+  // @TODO Update transaction data/ CROSS check transaction all the columns.
+  $payment = $api->order->fetch($order->data['merchant_order_id']);
+  $payment_object = $payment->payments();
+  $status = $payment_object['items'][0]->status; // eg : refunded, captured
+  $refund_status = $payment_object['items'][0]->refund_status; // eg : full, partial
+  $amount_refunded = ($payment_object['items'][0]->amount_refunded)/100;
+
+  switch ($status) {
+    case 'refunded':
+      $transaction->status = COMMERCE_PAYMENT_STATUS_SUCCESS;
+      // $transaction->remote_status = $result->response->gatewayCode;
+      $transaction->remote_status = $status;
+      $transaction->message = 'Refunded';
+      drupal_set_message(t('Transaction was processed succesfully'));
+      $return = TRUE;
+      break;
+    case 'partial':
+      $transaction->status = COMMERCE_PAYMENT_STATUS_SUCCESS;
+      $transaction->remote_status = $status;
+      $transaction->message = 'Refunded';
+      drupal_set_message(t('Transaction was processed succesfully, Partial refund of amount'. $amount_refunded .' was done'));
+      $return = TRUE;
+      break;
+    case 'PENDING':
+      $transaction->status = COMMERCE_PAYMENT_STATUS_PENDING;
+      $transaction->remote_status = $result->response->gatewayCode;
+      $transaction->message = $result->response->acquirerMessage;
+      drupal_set_message(t('Transaction pending'));
+      $return = TRUE;
+      break;
+    case 'FAILURE':
+      $transaction->status = COMMERCE_PAYMENT_STATUS_FAILURE;
+      $transaction->remote_status = $result->response->gatewayCode;
+      $transaction->message = $result->response->acquirerMessage;
+      break;
+    case 'UNKNOWN':
+      drupal_set_message(t('There was a problem processing your transaction. Your credit/debit card was not charged. Please try again later.'), 'error');
+      break;
+    case 'ERROR':
+      $transaction = _commerce_tpay_error_process($result, $transaction);
+      break;
+  }
+
+  commerce_payment_transaction_save($transaction);
+  return $return;
+}
+
+function _commerce_tpay_error_process($result, $transaction) {
+  if (isset($result->error)) {
+    $transaction->remote_status = $result->error->cause;
+    switch ($transaction->remote_status) {
+      case 'INVALID_REQUEST':
+      case 'SERVER_BUSY':
+        $transaction->message = $result->error->explanation;
+        break;
+      case 'REQUEST_REJECTED':
+        $transaction->message = 'Request rejected: Code ' . $result->error->supportCode;
+        break;
+      case 'SERVER_FAILED':
+        $transaction->message = 'Remote server error.';
+        break;
+    }
+    commerce_payment_transaction_save($transaction);
+  }
+  return $transaction;
+}
+
+/**
+ * Create an order.
+ * @return [type] [description]
+ */
+function tpay_order($amount, $key_id, $key_secret, $currency, $receipt, $payment_capture, $notes = '') {
+  $api = new Api($key_id, $key_secret);
+  $order = $api->order->create(array('amount' => $amount, "currency" => $currency, "order_id" => $receipt, 'payment_capture' => $payment_capture));
+
+   return $order;
+}
+
+function capture_payment($payment_id, $amount = '', $order_id = '', $payment_settings = '') {
+  $key_id = $payment_settings->key_id;
+  $key_secret = $payment_settings->key_secret;
+  $api = new Api($key_id, $key_secret);
+  $payment = $api->payment->fetch($payment_id);
+  if (strtolower((string) ($payment['status'] ?? '')) !== 'captured') {
+    $payload = (strtoupper((string) ($payment['currency'] ?? 'INR')) === 'INR' && $amount !== '')
+      ? array('amount' => $amount)
+      : array();
+    $payment->capture($payload);
+  }
+  return $payment;
+}

@@ -1,0 +1,10 @@
+name = Commerce Tpay
+description = Tpay payment services integrates in to the drupal commerce payment system.
+package = Commerce Payment
+core = 7.x
+project = commerce_tpay
+files[php][] = Tpay.php
+dependencies[] = commerce
+dependencies[] = commerce_payment
+dependencies[] = commerce_ui
+dependencies[] = commerce_order
